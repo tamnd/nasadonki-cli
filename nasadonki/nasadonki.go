@@ -1,62 +1,168 @@
-// Package nasadonki is the library behind the nasadonki command line:
-// the HTTP client, request shaping, and the typed data models for nasadonki.
-//
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// Package nasadonki is the library behind the donki command line:
+// the HTTP client, request shaping, and typed data models for NASA's DONKI
+// (Space Weather Database Of Notifications, Knowledge, Information) API
+// (api.nasa.gov/DONKI).
 package nasadonki
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"strings"
+	"net/url"
+	"sync"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to nasadonki. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "nasadonki/dev (+https://github.com/tamnd/nasadonki-cli)"
+// Host is the API host this client talks to.
+const Host = "api.nasa.gov"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at nasadonki.com; change it once you
-// know the real endpoints you want to read.
-const Host = "nasadonki.com"
-
-// BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
-
-// Client talks to nasadonki over HTTP.
-type Client struct {
-	HTTP      *http.Client
+// Config holds all tunable parameters for the Client.
+type Config struct {
+	BaseURL   string
+	APIKey    string
 	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
-	Rate    time.Duration
-	Retries int
-
-	last time.Time
+	Rate      time.Duration
+	Timeout   time.Duration
+	Retries   int
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
-func NewClient() *Client {
-	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
-		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+// DefaultConfig returns a Config with sensible defaults.
+func DefaultConfig() Config {
+	return Config{
+		BaseURL:   "https://api.nasa.gov/DONKI",
+		APIKey:    "DEMO_KEY",
+		UserAgent: "nasadonki-cli/0.1.0 (github.com/tamnd/nasadonki-cli)",
+		Rate:      500 * time.Millisecond,
+		Timeout:   30 * time.Second,
+		Retries:   3,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+// Client talks to the NASA DONKI API over HTTP.
+type Client struct {
+	cfg  Config
+	http *http.Client
+	mu   sync.Mutex
+	last time.Time
+}
+
+// NewClient returns a Client configured with cfg.
+func NewClient(cfg Config) *Client {
+	return &Client{
+		cfg:  cfg,
+		http: &http.Client{Timeout: cfg.Timeout},
+	}
+}
+
+// Flares fetches solar flare events for a date range.
+func (c *Client) Flares(ctx context.Context, start, end string) ([]Flare, error) {
+	body, err := c.query(ctx, "/FLR", start, end)
+	if err != nil {
+		return nil, err
+	}
+	var raw []rawFlare
+	if err := unmarshalList(body, &raw); err != nil {
+		return nil, fmt.Errorf("decode flares: %w", err)
+	}
+	out := make([]Flare, 0, len(raw))
+	for _, r := range raw {
+		out = append(out, convertFlare(r))
+	}
+	return out, nil
+}
+
+// CMEs fetches coronal mass ejection events for a date range.
+func (c *Client) CMEs(ctx context.Context, start, end string) ([]CME, error) {
+	body, err := c.query(ctx, "/CME", start, end)
+	if err != nil {
+		return nil, err
+	}
+	var raw []rawCME
+	if err := unmarshalList(body, &raw); err != nil {
+		return nil, fmt.Errorf("decode cmes: %w", err)
+	}
+	out := make([]CME, 0, len(raw))
+	for _, r := range raw {
+		out = append(out, convertCME(r))
+	}
+	return out, nil
+}
+
+// SEPs fetches solar energetic particle events for a date range.
+func (c *Client) SEPs(ctx context.Context, start, end string) ([]SEP, error) {
+	body, err := c.query(ctx, "/SEP", start, end)
+	if err != nil {
+		return nil, err
+	}
+	var raw []rawSEP
+	if err := unmarshalList(body, &raw); err != nil {
+		return nil, fmt.Errorf("decode seps: %w", err)
+	}
+	out := make([]SEP, 0, len(raw))
+	for _, r := range raw {
+		out = append(out, convertSEP(r))
+	}
+	return out, nil
+}
+
+// HSSs fetches high speed stream events for a date range.
+func (c *Client) HSSs(ctx context.Context, start, end string) ([]HSS, error) {
+	body, err := c.query(ctx, "/HSS", start, end)
+	if err != nil {
+		return nil, err
+	}
+	var raw []rawHSS
+	if err := unmarshalList(body, &raw); err != nil {
+		return nil, fmt.Errorf("decode hss: %w", err)
+	}
+	out := make([]HSS, 0, len(raw))
+	for _, r := range raw {
+		out = append(out, HSS{ID: r.HSSID, EventTime: r.EventTime})
+	}
+	return out, nil
+}
+
+// Notifications fetches all DONKI notifications for a date range.
+func (c *Client) Notifications(ctx context.Context, start, end string) ([]Notification, error) {
+	body, err := c.query(ctx, "/notifications", start, end)
+	if err != nil {
+		return nil, err
+	}
+	var raw []rawNotification
+	if err := unmarshalList(body, &raw); err != nil {
+		return nil, fmt.Errorf("decode notifications: %w", err)
+	}
+	out := make([]Notification, 0, len(raw))
+	for _, r := range raw {
+		out = append(out, Notification{
+			MessageType:      r.MessageType,
+			MessageID:        r.MessageID,
+			MessageURL:       r.MessageURL,
+			MessageBody:      r.MessageBody,
+			MessageIssueTime: r.MessageIssueTime,
+		})
+	}
+	return out, nil
+}
+
+// query builds a URL for the given endpoint + date range and fetches it.
+func (c *Client) query(ctx context.Context, endpoint, start, end string) ([]byte, error) {
+	q := url.Values{}
+	q.Set("api_key", c.cfg.APIKey)
+	if start != "" {
+		q.Set("startDate", start)
+	}
+	if end != "" {
+		q.Set("endDate", end)
+	}
+	return c.get(ctx, c.cfg.BaseURL+endpoint+"?"+q.Encode())
+}
+
+func (c *Client) get(ctx context.Context, rawURL string) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	for attempt := 0; attempt <= c.cfg.Retries; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
@@ -64,7 +170,7 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			case <-time.After(backoff(attempt)):
 			}
 		}
-		body, retry, err := c.do(ctx, url)
+		body, retry, err := c.do(ctx, rawURL)
 		if err == nil {
 			return body, nil
 		}
@@ -73,128 +179,141 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("get %s: %w", url, lastErr)
+	return nil, fmt.Errorf("get %s: %w", rawURL, lastErr)
 }
 
-func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, err error) {
+func (c *Client) do(ctx context.Context, rawURL string) ([]byte, bool, error) {
 	c.pace()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", c.UserAgent)
-
-	resp, err := c.HTTP.Do(req)
+	req.Header.Set("User-Agent", c.cfg.UserAgent)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, true, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		return nil, true, fmt.Errorf("http %d", resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, false, fmt.Errorf("http %d", resp.StatusCode)
 	}
-
 	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, true, err
-	}
-	return b, false, nil
+	return b, err != nil, err
 }
 
-// pace blocks until at least Rate has passed since the previous request.
 func (c *Client) pace() {
-	if c.Rate <= 0 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cfg.Rate <= 0 {
 		return
 	}
-	if wait := c.Rate - time.Since(c.last); wait > 0 {
+	if wait := c.cfg.Rate - time.Since(c.last); wait > 0 {
 		time.Sleep(wait)
 	}
 	c.last = time.Now()
 }
 
 func backoff(attempt int) time.Duration {
-	d := time.Duration(attempt) * 500 * time.Millisecond
-	if d > 5*time.Second {
-		d = 5 * time.Second
-	}
-	return d
+	return min(time.Duration(attempt)*500*time.Millisecond, 5*time.Second)
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on nasadonki.com. It is a stand-in for the typed records you
-// will model from the real nasadonki endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `nasadonki cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
+// unmarshalList handles both null and [] responses as empty slices.
+func unmarshalList[T any](body []byte, out *[]T) error {
+	if len(body) == 0 || string(body) == "null" {
+		*out = nil
+		return nil
+	}
+	return json.Unmarshal(body, out)
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
-	if err != nil {
-		return nil, err
-	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
+// --- raw API types ---
+
+type rawLinkedEvent struct {
+	ActivityID string `json:"activityID"`
 }
 
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
-	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out, nil
+type rawInstrument struct {
+	DisplayName string `json:"displayName"`
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
+type rawFlare struct {
+	FlrID          string           `json:"flrID"`
+	BeginTime      string           `json:"beginTime"`
+	PeakTime       string           `json:"peakTime"`
+	EndTime        string           `json:"endTime"`
+	ClassType      string           `json:"classType"`
+	SourceLocation string           `json:"sourceLocation"`
+	LinkedEvents   []rawLinkedEvent `json:"linkedEvents"`
 }
 
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
+type rawCME struct {
+	ActivityID     string          `json:"activityID"`
+	StartTime      string          `json:"startTime"`
+	SourceLocation string          `json:"sourceLocation"`
+	Instruments    []rawInstrument `json:"instruments"`
+}
+
+type rawSEP struct {
+	SepID       string          `json:"sepID"`
+	EventTime   string          `json:"eventTime"`
+	Instruments []rawInstrument `json:"instruments"`
+}
+
+type rawHSS struct {
+	HSSID     string `json:"hssID"`
+	EventTime string `json:"eventTime"`
+}
+
+type rawNotification struct {
+	MessageType      string `json:"messageType"`
+	MessageID        string `json:"messageID"`
+	MessageURL       string `json:"messageURL"`
+	MessageBody      string `json:"messageBody"`
+	MessageIssueTime string `json:"messageIssueTime"`
+}
+
+// --- converters ---
+
+func convertFlare(r rawFlare) Flare {
+	linked := make([]string, 0, len(r.LinkedEvents))
+	for _, le := range r.LinkedEvents {
+		linked = append(linked, le.ActivityID)
 	}
-	return s
+	return Flare{
+		ID:             r.FlrID,
+		BeginTime:      r.BeginTime,
+		PeakTime:       r.PeakTime,
+		EndTime:        r.EndTime,
+		ClassType:      r.ClassType,
+		SourceLocation: r.SourceLocation,
+		LinkedEvents:   linked,
+	}
+}
+
+func convertCME(r rawCME) CME {
+	instruments := make([]string, 0, len(r.Instruments))
+	for _, inst := range r.Instruments {
+		instruments = append(instruments, inst.DisplayName)
+	}
+	return CME{
+		ID:             r.ActivityID,
+		StartTime:      r.StartTime,
+		SourceLocation: r.SourceLocation,
+		Instruments:    instruments,
+	}
+}
+
+func convertSEP(r rawSEP) SEP {
+	instruments := make([]string, 0, len(r.Instruments))
+	for _, inst := range r.Instruments {
+		instruments = append(instruments, inst.DisplayName)
+	}
+	return SEP{
+		ID:          r.SepID,
+		EventTime:   r.EventTime,
+		Instruments: instruments,
+	}
 }
